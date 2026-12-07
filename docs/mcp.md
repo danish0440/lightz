@@ -6,12 +6,15 @@ stdio (protocol revision `2025-06-18`; `2025-03-26` and `2024-11-05` clients are
 server lives in `crates/mcp` (`lightz-mcp`, layer L5) and is hand-written: no async runtime,
 no C dependencies.
 
-It runs in one of two modes:
+It runs in one of these modes:
 
 | Mode | Command | What it drives |
 |---|---|---|
-| **Headless** (default) | `lightz-cli mcp [--demo] [FILES/FOLDERS…]` | An in-process engine `Session`. Develop, render and export without a window. |
-| **Connect** | `lightz-cli mcp --connect [127.0.0.1:7980]` | A running desktop app started with `lightz --control 7980`, through its loopback JSON-lines control channel ([control-protocol.md](control-protocol.md)). Adds the UI tools (screenshot, clicks, keys, pointer gestures). |
+| **Open window** | `lightz-cli mcp [--when-closed launch\|headless\|error]` | While the open LightZ window accepts agents (Settings › AI Agents shows whether it does), each tool call goes to it, found by itself: no port, token or flag in the client's configuration. Otherwise a session without a window. See [Agents in the open window](#agents-in-the-open-window). |
+| **Headless** | `lightz-cli mcp --headless`, or with `--demo`, `--library DIR` or FILES/FOLDERS | An in-process engine `Session`. Develop, render and export without a window. Plain `mcp` is this mode while no window accepts agents. |
+| **Connect** | `lightz-cli mcp --connect [127.0.0.1:7980]` | A running desktop app started with `lightz --control 7980`, through its loopback JSON-lines control channel ([control-protocol.md](control-protocol.md)). Use the same port in both. |
+
+The open-window and connect modes add the UI tools (screenshot, clicks, keys, pointer gestures).
 
 Options: `--library DIR` opens (or creates) a persistent LightZ library — the same crash-safe
 format the desktop app uses (`~/Pictures/LightZ Library` by default there) — so ratings, edits and albums
@@ -20,9 +23,16 @@ is open in one program at a time (`catalog.lock` in the library folder): while t
 it open, `--library` on the same folder fails with "This library is already open in LightZ
 (process N …)" — use connect mode to work with the running app instead;
 `--demo` starts the headless session with the procedurally generated demo library;
-`--compact` lists only the helper tools (see below). In connect mode the server starts even when
+`--command-tools` also lists one tool per command (see below; by default only the helper tools are
+listed, and `--compact`, which used to ask for that, is still accepted). In connect mode the server starts even when
 the app is not running yet and connects on the first call (and reconnects if the app restarts).
-A request is sent again only when it never reached the app. If the connection drops after a request
+With `--command-tools`, an initial `tools/list` while the app is offline contains only helper tools.
+The server does not poll while idle. After the app starts, request `tools/list` again to get the full list,
+or allow the next `tools/call` or `resources/read` request to trigger the connection check. A successful check after an incomplete list
+can send `notifications/tools/list_changed`, telling the client to refresh its list.
+A request is sent again (once) only when it never reached the app: it could not be sent, or the app's
+idle-close notice came back in its place (the app closed the idle connection without reading it; see
+[control-protocol.md](control-protocol.md)). If the connection drops after a request
 was sent but before its reply, the tool fails with "the outcome is unknown" and nothing is resent, so a
 command such as undo can't run twice: check the app's state before retrying. Replies must be
 newline-terminated, at most 64 MiB before the newline (including encoded previews/screenshots),
@@ -32,6 +42,41 @@ an unknown outcome without resending. An idless `ok: false` with a string `error
 as a pre-dispatch refusal (for example, too many control connections); the next call reconnects.
 
 Logs go to stderr; stdout carries only protocol messages.
+
+## Agents in the open window
+
+While the desktop app accepts agents in its window (Settings › AI Agents shows whether it does and on which
+port), it:
+
+- serves its control channel for agents on `127.0.0.1` (Settings › AI Agents › Control Port; 0, the default,
+  picks a free port), with a token kept in its settings folder (`agent-control.token`, readable by its owner only);
+- publishes where in `agent-connection.json` beside it, which `lightz-cli mcp` reads on every tool call, so
+  the app may start, quit or change port while the MCP client stays connected;
+- stops the server and removes the file as soon as it stops accepting agents, without a restart. A file a crashed
+  launch left behind is removed at the next start.
+
+The CLI signs in with a challenge handshake: the app first proves it holds the token, and the token itself
+never crosses the wire, so a program that took the port of an app that quit learns nothing. The window's
+requests run through the same control methods as `--control` ([control-protocol.md](control-protocol.md));
+replies are capped at 8 MiB on this channel, so ask for screenshots and renders with a `path` or a `maxSize`.
+
+While agents may use LightZ but it is closed, Settings › AI Agents › *When LightZ is closed* decides
+(`--when-closed` overrides it for one session): open LightZ and wait for it, work without a window, or an
+error that tells the agent to ask you to open it. A session that went headless stays headless, so the library
+doesn't change under the agent. Listing the tools never starts the app; only a tool call does.
+
+`lightz --control PORT` keeps its own server for the whole run, which connect mode reaches; Settings › AI
+Agents then says the launch options manage the connection. LightZ Nightly and in-memory sessions (`--memory`, `--demo`) take no agents this way, and the web version has no
+connection for them.
+
+Settings › AI Agents changes only by your own input: no command writes it, and a change made by control input
+(an agent's click or typing) is not saved. The folders there are what the `agent_folders` tool tells the
+agent (empty: `Documents/ArtCraft/Agents/LightZ`). LightZ doesn't hold an agent to them yet, on any
+path, and `agent_folders` says so (`"confined": false`). Their Browse… buttons don't open a folder picker yet;
+type the path.
+
+LightZ writes no MCP client configuration itself: add `lightz-cli mcp` to your client as below. To drive
+a window that doesn't accept agents, start it with `lightz --control 7980` and use connect mode.
 
 ## Wiring it into a client
 
@@ -43,7 +88,10 @@ Build once: `cargo build --release -p lightz-cli` (binary: `target/release/light
 # headless, with a folder of photos imported at start
 claude mcp add lightz -- /path/to/lightz/target/release/lightz-cli mcp ~/Pictures/shoot
 
-# or: drive the running desktop app (start it with `lightz --control 7980`)
+# or: the open desktop app, while it accepts agents
+claude mcp add lightz-app -- /path/to/lightz/target/release/lightz-cli mcp
+
+# or: a desktop app started with `lightz --control 7980`
 claude mcp add lightz-app -- /path/to/lightz/target/release/lightz-cli mcp --connect 127.0.0.1:7980
 ```
 
@@ -54,7 +102,7 @@ Or check a project-scoped `.mcp.json` into your repo:
   "mcpServers": {
     "lightz": {
       "command": "/path/to/lightz/target/release/lightz-cli",
-      "args": ["mcp", "--connect", "127.0.0.1:7980"]
+      "args": ["mcp"]
     }
   }
 }
@@ -72,18 +120,25 @@ Register the CLI's stdio server with Codex using its **absolute** installed path
 # Headless: a persistent library whose edits survive MCP restarts.
 codex mcp add lightz -- "/absolute/path/lightz-cli" mcp --library "/absolute/path/library"
 
-# Live desktop: start the app on the matching loopback port first.
+# Live desktop: the open window, while it accepts agents.
+codex mcp add lightz-app -- "/absolute/path/lightz-cli" mcp
+
+# Live desktop on a loopback port: start the app first, on the matching port.
 "/absolute/path/LightZ.app/Contents/MacOS/LightZ" --library "/absolute/path/library" --control 7980
 codex mcp add lightz-app -- "/absolute/path/lightz-cli" mcp --connect 127.0.0.1:7980
 ```
 
 Choose one mode for a library: a headless server cannot open a library already locked by
-the desktop app. Connect mode edits the window's actual library and reconnects after the
-app restarts. An external library path keeps the catalog on that drive. Copy/move imports
+the desktop app. The open-window and connect modes edit the window's actual library and find
+the app again after it restarts. An external library path keeps the catalog on that drive. Copy/move imports
 default to the library's `Originals/` folder; add-mode imports keep the originals at their
 existing paths. The library path does not relocate settings, logs or optional models (see
 the README's settings/log locations). Make sure an external drive is mounted before
 starting either process.
+
+Folder imports, Local browsing and Synchronize Folder scans skip the library's managed
+folders, including `Originals/`, `thumbs/` and links to files inside them. Photo folders
+beside the catalog remain browsable. Import still attempts explicitly selected files.
 
 `codex mcp list` confirms registration, not a successful tool call. After adding the server,
 restart the client's MCP connections and verify `doc_inspect` or `query_photos` against the
@@ -96,13 +151,13 @@ The release packages ship `lightz-cli` alongside the desktop app, so no build is
 
 | Install | CLI |
 |---|---|
-| Windows (MSI) | `C:\Program Files\LightZ\lightz-cli.exe` by default (wherever you installed it otherwise), not on `PATH` |
+| Windows (MSI) | `%LOCALAPPDATA%\Programs\ArtCraft\LightZ\lightz-cli.exe` by default (`C:\Program Files\ArtCraft\LightZ\lightz-cli.exe` for an all-users install, under `Program Files (x86)` instead for the 32-bit build, or wherever you installed it otherwise), not on `PATH` |
 | Linux (deb, rpm) | `/usr/bin/lightz-cli` |
-| macOS | the separate `lightz-cli-<version>-macos-<arch>.zip` release asset (the `.app` holds only the desktop app) |
+| macOS | `LightZ.app/Contents/MacOS/lightz-cli` (inside the app), or the separate `lightz-cli-<version>-macos-<arch>.zip` release asset |
 
 ```sh
-# Windows, default install folder
-claude mcp add lightz -- "C:\Program Files\LightZ\lightz-cli.exe" mcp
+# Windows (PowerShell), default install folder
+claude mcp add lightz -- "$env:LOCALAPPDATA\Programs\ArtCraft\LightZ\lightz-cli.exe" mcp
 # Linux, or macOS with the CLI unzipped onto PATH
 claude mcp add lightz -- lightz-cli mcp
 ```
@@ -129,8 +184,8 @@ During development you can also point the client at `cargo run --release -p ligh
 ## Shared core tools
 
 These follow the same conventions as [filmcraft #28](https://github.com/storytold/filmcraft/pull/28).
-They are listed in both full and compact mode; existing documented helpers remain listed too.
-There are no hidden compatibility aliases.
+They are listed with or without `--command-tools`; existing documented helpers remain listed too.
+The older `list_commands` and `run_command` names remain callable but are not advertised.
 
 | Tool | Arguments | Result |
 |---|---|---|
@@ -140,20 +195,38 @@ There are no hidden compatibility aliases.
 | `doc_inspect` | none | Library state and catalog counts |
 | `render_preview` | `id?`, `max_side?`, `format?` | Image; neither changes selection nor saves a file |
 
-Each edit in a batch has its own undo step. Connect mode also lists `ui_inspect` and
-`ui_screenshot` (the latter has no output-path argument). The existing `inspect_ui`,
-`screenshot`, `list_commands`, `run_command` and `render_photo` keep their documented arguments.
+Each edit in a batch has its own undo step. Connect mode also lists `ui_inspect`,
+`ui_screenshot` and `screenshot`. `render_preview` and `ui_screenshot` only return an image, while
+`render_photo` and `screenshot` can also save it to `path`. The older names `list_commands`,
+`run_command {command, params?}` and `inspect_ui` are no longer listed but stay callable as aliases
+of `command_list`, `command_run {id, params?}` and `ui_inspect`, so existing clients and scripts
+keep working.
 Ports and connect mode are unchanged.
 
-Every listed tool has a title and all four MCP hints. Generated command tools are conservatively
-marked as edits. Helpers with optional output paths are marked as writers; `export` is not
-idempotent because the default conflict policy chooses a new filename on repeated calls.
+Every listed tool has a title and all four MCP hints. Generated command tools are marked as edits
+unless the engine reports `read_only: true` in `engine.commands`. UI-only commands omit the field
+and are treated as edits. A read-only command itself makes no edit; internal caches may refresh,
+and a call can still advance work already queued by the app, such as retrying an earlier save.
+Generated read-only commands are marked read-only, idempotent and non-destructive.
+`export`, `render_photo` and `screenshot` have `readOnlyHint: false` and
+`destructiveHint: true`: their caller-supplied output paths can replace existing files, even
+when a path is optional. The image-only `render_preview` and `ui_screenshot` remain read-only
+and non-destructive. These annotations are client hints, not a file-access sandbox.
+`export` is not idempotent because the default conflict policy chooses a new filename on repeated calls.
 Unknown helper argument keys return JSON-RPC `-32602` naming the key and accepted arguments.
 Generated `cmd_*` tools and nested command params remain free-form: the registry has prose
 parameter docs, not machine-readable schemas. Existing command validation (including strict
 export options) is preserved. Escaped tool panics return `isError: true`, and the session keeps
 serving; backend panics during resource reads or tool listing return an internal error.
+`prefs.setBackgroundPrep` rejects unknown setting names and rejects `settings` when `reset` is true.
+Reset requires an open library.
 The headless backend owns its session directly, without a session mutex.
+
+`import`, `set_develop`, `command_batch`, `render_photo`, `render_preview` and the screenshot tools
+declare an `outputSchema`; each successful result carries a conforming `structuredContent` (the
+text block stays for older clients). The image tools return `{id?, width, height, path?}` as
+`structuredContent` next to the image. Other tools declare none: their result shape depends on the
+command or the backend (`export` answers differently with and without the desktop app).
 
 `lightz://document` and `lightz://commands` contain JSON matching `doc_inspect` and
 `command_list`. Existing resources remain available. Requests declaring MCP 2026-07-28 in
@@ -165,18 +238,19 @@ per-request `_meta` receive `resultType: complete` and list/read cache hints; re
 
 | Tool | Does |
 |---|---|
-| `list_commands {filter?}` | Every command: id, label, menu, shortcut, parameter doc, enabled now |
-| `run_command {command, params?}` | Run any command by id |
-| `import {paths, album?, mode?, destination?, organize?, rename?}` | Import files/folders (folders are scanned recursively); the first new photo becomes active. `mode: "copy"` copies into `destination` (default: the library's Originals/), `mode: "move"` moves there (each original and its XMP sidecars are removed from the source only after the copy is verified and catalogued; duplicates and failures keep their sources; the result's `moved` / `kept` list what moved and what stayed, and why; undo leaves the moved files at the destination), filed by `organize`: `date` (YYYY/YYYY-MM-DD), `month`, `flat` or a folder template such as `{date:%Y}/{date:%Y%m%d}` (→ `2026/20260114`; capture date, else the import date; always inside the destination), and named by the `rename` template (`run_command photo.renameTokens` lists the tags) |
+| `command_list {filter?, enabled_only?}` | Every command: id, label, menu, shortcut, parameter doc, enabled now |
+| `command_run {id, params?}` | Run any command by id |
+| `import {paths, album?, mode?, destination?, organize?, rename?}` | Import files/folders (folders are scanned recursively); the first new photo becomes active. `mode: "copy"` copies into `destination` (default: the library's Originals/), `mode: "move"` moves there (each original and its XMP sidecars are removed from the source only after the copy is verified and catalogued; duplicates and failures keep their sources; the result's `moved` / `kept` list what moved and what stayed, and why; undo leaves the moved files at the destination), filed by `organize`: `date` (YYYY/YYYY-MM-DD), `month`, `flat` or a folder template such as `{date:%Y}/{date:%Y%m%d}` (→ `2026/20260114`) or `{date:%Y}/{date:%B}` (→ `2026/January`; capture date, else the import date; always inside the destination), and named by the `rename` template (`command_run photo.renameTokens` lists the tags) |
 | `query_photos {filter?, sort?, offset?, limit?}` | Photos in the current view (or matching a catalog `Filter`) |
 | `select_photos {ids, active?, mode?}` | Set the selection / active photo. Every id (and `active`) must be in the library: an unknown id is a tool error (`no such photo 9999`) and the selection and active photo are left as they were |
 | `list_controls {section?}` | Every develop slider: id (`light.exposure`…), range, default, current value |
 | `get_develop {id?}` | Full develop-settings JSON, with `process`: the rendering process the photo is on ([process-versions.md](process-versions.md)) |
-| `set_develop {id?, values?, settings?, label?}` | `values`: `{controlId: number}`; `settings`: partial develop JSON deep-merged. Undoable. A `crop.angle` value turns the crop as `crop.straighten` does: kept if it still fits, else shrunk to the largest crop of its aspect inside the photo (`settings` is merged as given, unfitted). White balance: `values` with `wb.temp` / `wb.tint` is Kelvin on raws with colour matrices (DNG, and cameras LightZ has matrices for) and relative (6500 = as shot) elsewhere; a `settings.wb` with `temp` / `tint` and no `"scale": "kelvin"` is read on the relative scale on every raw (see [control-protocol.md](control-protocol.md)) |
-| `apply_preset {preset, amount?, ids?}` | Apply a preset (ids from `cmd_presets_list`) |
+| `set_develop {id?, values?, settings?, label?}` | `values`: `{controlId: number}`; `settings`: partial develop JSON deep-merged. Undoable. A `crop.angle` value turns the crop as `crop.straighten` does: kept if it still fits, else shrunk to the largest crop of its aspect inside the photo (`settings` is merged as given, unfitted). White balance: `values` with `wb.temp` / `wb.tint` is Kelvin on raws with colour matrices (DNG, and cameras LightZ has matrices for) and relative (6500 = as shot) elsewhere; a `settings.wb` with `temp` / `tint` and no `"scale": "kelvin"` is read on the relative scale on every raw, and one that names only `temp` or only `tint` resolves the field it leaves out against the photo, so that field keeps its look; on a photo still on As Shot (or on a named white balance preset, on a raw with matrices) the white it really renders is written out as Custom values first, so the number named takes effect instead of being stored unread (#2910, and its review); `apply_preset` resolves a preset that names one number the same way (see [control-protocol.md](control-protocol.md)) |
+| `apply_preset {preset, amount?, ids?}` | Apply a preset (ids from the `presets.list` command) |
 | `crop {id?, rect?, angle?, reset?}` | Normalized crop rect `[x0,y0,x1,y1]` and straighten angle; at least one of `rect`, `angle`, `reset: true`. The crop always ends inside the photo: an `angle` alone keeps the crop if it still fits, else shrinks it to the largest of its aspect that does |
 | `render_photo {id?, size?, format?, path?}` | Render with current settings → **image content** (PNG, or JPEG with `format: "jpeg"`), long edge `size` (default 1024) |
-| `export {path \| dir, id? \| ids?, format?, longEdge? \| shortEdge? \| width?/height? \| megapixels? \| percent?, dontEnlarge?, ppi?, quality?, colorSpace?, bitDepth?, …}` | Full-quality render to `.png` / `.jpg` / `.tif` / `.webp` / `.avif` / `.jxl` (`jxlLossless`, `jxlEffort`, `jxlProgressive`); `format: "original"` copies the file + an XMP sidecar with the edits, `format: "dng"` writes raw photos as DNG with the edits embedded. No size param = 3000 px long edge; `longEdge: 0` = full size (cropped, native resolution); `width` + `height` fit either orientation; `dontEnlarge` defaults to true |
+| `export {path \| dir, id? \| ids?, format?, longEdge? \| shortEdge? \| width?/height? \| megapixels? \| percent?, dontEnlarge?, ppi?, quality?, colorSpace?, bitDepth?, …}` | Full-quality render to `.png` / `.jpg` / `.tif` / `.webp` / `.avif` / `.jxl` (`jxlLossless`, `jxlEffort`, `jxlProgressive`); `format: "original"` copies the file + an XMP sidecar with the edits, `format: "dng"` writes raw photos as DNG with the edits embedded. No size param = 3000 px long edge; `longEdge: 0` = full size (cropped, native resolution); `width` + `height` fit either orientation (Lightroom's Dimensions); with `fit: "widthHeight"` they limit the width and the height as the photo stands (Width & Height); `dontEnlarge` defaults to true |
+| `agent_folders` | Where to open and save files: `read_folder` and `write_folder` (Settings › AI Agents, else `Documents/ArtCraft/Agents/LightZ`), and `confined: false` (LightZ doesn't hold an agent to them yet) |
 
 `get_develop {id}` and `render_photo {id}` use that photo without changing the selection.
 `set_develop`, `crop` and `export` with a supplied photo `id` end the current edit interaction,
@@ -184,29 +258,29 @@ replace the selection with that one photo and make it active. Without `id`,
 `get_develop`, `set_develop` and `crop` use the active photo; `render_photo` also falls back to the first
 selected photo, and `export` uses the selection for batch export, as above.
 
-### Connect mode only
+### Open-window and connect modes only
 
 | Tool | Does |
 |---|---|
 | `screenshot {maxSize?, format?, path?}` | The app window as an image, after pending renders finish |
-| `inspect_ui` | View, panel, window/image rects, selection, status |
+| `ui_inspect` | View, panel, window/image rects, selection, status |
 | `set_ui {state}` | Merge UI state, e.g. `{"view": "detail"}` |
 | `list_widgets {filter?}` / `click {widget \| x,y, count?, button?}` | Widgets by automation id; real egui clicks (`button: "right"` right-clicks) |
 | `press_key {key, cmd?, shift?, alt?}` / `type_text {text}` | Keyboard input (shortcuts) |
-| `clipboard {action, text?}` | Cut, copy or paste in the focused text field (⌘X / ⌘C / ⌘V; refused when none has the focus; cut and copy write the system clipboard); `inspect_ui` → `copied` is what was copied |
+| `clipboard {action, text?}` | Cut, copy or paste in the focused text field (⌘X / ⌘C / ⌘V; refused when none has the focus; cut and copy write the system clipboard); `ui_inspect` → `copied` is what was copied |
 | `pointer_gesture {events}` | Gestures in normalized image coordinates (brush strokes, gradients, crop handles) |
 
 In headless mode these return a tool error explaining how to start the app.
 
 ### One tool per command
 
-Everything is a command in LightZ, so `tools/list` also contains one tool per entry of the
-command registry (engine commands, plus the app's UI commands such as `view.detail` when
+Everything is a command in LightZ. With `--command-tools`, `tools/list` also contains one tool per
+entry of the command registry (engine commands, plus the app's UI commands such as `view.detail` when
 connected): the id with `.` replaced by `_` and a `cmd_` prefix — `photo.rate` → `cmd_photo_rate`,
 `develop.set` → `cmd_develop_set`, `edit.undo` → `cmd_edit_undo`. Arguments are the command's
-JSON params (documented in each tool's description and by `list_commands`). Pass `--compact` to
-leave these per-command tools out when a client struggles with a large tool list; `run_command`
-still reaches every command.
+JSON params (documented in each tool's description and by `command_list`). Per-command tools are
+not advertised by default, but `command_run` still reaches every command. When both flags are
+passed, the last one wins; `--compact` turns per-command advertising off again.
 
 Slideshow slides, for example: `cmd_slideshow_layout` reads or changes the slide layout (margins,
 zoom to fill, stroke border, cast shadow, backdrop colour, colour wash, background image; saved with
@@ -235,7 +309,7 @@ A raw LightZ couldn't decode when it was imported is shown from its embedded pre
 (`previewOnly` in `catalog.query`). The desktop app rechecks such photos in the background when a
 library opens in a newer (or older) LightZ version, so a raw the new decoder handles develops
 from its raw data without a manual Reload. Headless sessions don't do this on their own: call
-`cmd_library_recheckPreviewOnly` (`{all: true}` ignores the version stamps, e.g. to test a decoder
+`command_run` with `id: "library.recheckPreviewOnly"` (`params: {all: true}` ignores the version stamps, e.g. to test a decoder
 build) → `{checked, updated, cleared}`. Like the app's recheck, it isn't an undo step and keeps
 develop settings and history.
 
@@ -247,9 +321,17 @@ develop settings and history.
 |---|---|
 | `lightz://library` | Source, filter, sort, selection, undo/redo labels (`library.state`) |
 | `lightz://photos` | Photos in the current view (`catalog.query`) |
-| `lightz://photo/active` | Everything about the active photo (`photo.inspect`), including the camera's focus point as `meta.focus` when the file records one ([focus-points.md](focus-points.md); `run_command photo.readFocusPoints {wait: true}` reads it for photos imported before it was read, a few KB per file) |
+| `lightz://photo/active` | Everything about the active photo (`photo.inspect`), including the camera's focus point as `meta.focus` when the file records one ([focus-points.md](focus-points.md); `command_run photo.readFocusPoints {wait: true}` reads it for photos imported before it was read, a few KB per file) |
 | `lightz://develop/active` | The active photo's develop settings (`develop.get`) |
 | `lightz://controls` | Every develop control with its current value (`develop.controls`) |
+
+`resources/templates/list` lists two templates that read any photo by id without changing the
+selection or the active photo; an unknown or non-numeric id is `-32002`:
+
+| URI template | Content |
+|---|---|
+| `lightz://photo/{id}` | Everything about that photo (`photo.inspect {id}`) |
+| `lightz://develop/{id}` | That photo's develop settings (`develop.get {id}`) |
 
 Read these resources again to poll current state; they are snapshots, and `initialize` advertises
 `resources.subscribe: false`. `lightz://photo/active` includes the photo's `id` and `develop`
@@ -313,10 +395,10 @@ lightz-cli calibrate --max 300 ~/Pictures/2026   # camera colour profiles (docs/
 
 ## Tests
 
-- `crates/mcp/tests/e2e.rs` — M0.9 acceptance: over the stdio framing, set exposure and render;
+- `crates/mcp/tests/it/e2e.rs` — M0.9 acceptance: over the stdio framing, set exposure and render;
   checks the decoded PNG gets brighter/darker. Runs headless and through the TCP transport
   (`Remote`) against a stand-in control server; also import → render → JPEG export of a real file.
-- `apps/lightz-cli/tests/cli.rs` — spawns `lightz-cli mcp` with real pipes; `render`;
+- `apps/lightz-cli/tests/it/cli.rs` — spawns `lightz-cli mcp` with real pipes; `render`;
   `commands`.
 
 ## Add to Apple Photos (macOS)
@@ -338,8 +420,8 @@ can add what](apple-photos.md#how-it-works).
 
 ## Export progress and cancellation
 
-Headless direct `export`, `command_run` / `run_command` with `app.export`, and `cmd_app_export`
-calls report photo-count progress when `params._meta.progressToken` is a string or number.
+Headless direct `export`, `command_run` with `app.export`, and `cmd_app_export`
+(listed with `--command-tools`) calls report photo-count progress when `params._meta.progressToken` is a string or number.
 Notifications are strictly increasing, at most ten per second plus the final total. No token
 means no notifications. `ping` is answered at photo boundaries; other requests wait in order
 until the export ends. EOF lets a pending export finish and preserves queued requests.
