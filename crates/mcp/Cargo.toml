@@ -9,8 +9,15 @@ description = "LightZ MCP server (L5): JSON-RPC 2.0 over stdio, driving a runnin
 workspace = true
 
 [dependencies]
+craft-mime = { workspace = true }
 lightz-engine = { workspace = true }
 lightz-codecs = { workspace = true }
 lightz-raster = { workspace = true }
 serde_json = { workspace = true }
 log = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# The live client: tool calls go to the open window while the AppZ's switch allows it.
+craft-control = { workspace = true }
+# The challenge sign-in to the window's agent server (`craft_automation::client`; no egui without `ui`).
+craft-automation = { workspace = true }
