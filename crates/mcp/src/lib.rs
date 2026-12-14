@@ -11,6 +11,10 @@
 //!   control-channel method names itself (rendering with the engine's pipeline and encoding with
 //!   `lightz-codecs`), so agents can develop photos and look at the result without a window.
 //!
+//! - [`live::Live`] (plain `lightz-cli mcp` with the suite's `AI-MCP` flag) sends each call to
+//!   the open window while the AppZ's switch lets agents use LightZ, found through
+//!   the connection file the app publishes, and otherwise to a [`Headless`] session.
+//!
 //! Entry points: [`Server::serve_stdio`] (process stdin), [`Server::serve`] (caller-managed
 //! streams), and [`Server::handle_line`] (one message).
 #![forbid(unsafe_code)]
@@ -19,8 +23,12 @@
 mod backend;
 mod base64;
 mod headless;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod live;
 mod server;
 mod tools;
+#[cfg(not(target_arch = "wasm32"))]
+mod window;
 
 pub use backend::{Backend, ProgressHook, Remote};
 pub use base64::{base64_decode, base64_encode};
@@ -33,3 +41,14 @@ pub const DEFAULT_ADDR: &str = "127.0.0.1:7980";
 
 #[cfg(test)]
 mod tests;
+
+/// Held by tests that start a child process (a copy of the test binary) and by tests that run a
+/// loopback socket server, so the two never overlap. On Windows the child can inherit a socket the
+/// server just accepted; when the child exits, Windows closes its copy abortively and the test's
+/// connection is reset ("An existing connection was forcibly closed"), which failed the
+/// `backend` reply tests whenever they ran alongside a child-process test.
+#[cfg(test)]
+pub(crate) fn serial_sockets_and_children() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
