@@ -82,7 +82,7 @@ fn name_faces(s: &mut Session, p: &Value) -> Result<Value> {
 /// makes the face yours: a later "Detect Faces" run no longer replaces it.
 fn set_name(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "faces.setName";
-    let id = p.get("id").and_then(Value::as_u64).map(lightz_catalog::PhotoId).or_else(|| s.active()).ok_or_else(|| bad(C, "no photo"))?;
+    let id = super::photo_id(p, C)?.or_else(|| s.active()).ok_or_else(|| bad(C, "no photo"))?;
     let index = p.get("index").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok()).ok_or_else(|| bad(C, "missing or invalid `index`"))?;
     let name = name_param(p, C)?;
     let mut meta = s.catalog.photo(id).ok_or_else(|| bad(C, "no such photo"))?.meta.clone();
@@ -176,6 +176,11 @@ fn rename_person(s: &mut Session, p: &Value) -> Result<Value> {
     if s.filter.person.as_deref().is_some_and(|n| n.trim().to_lowercase() == from_key) {
         s.filter.person = Some(to.clone());
     }
+    if let Some(f) = s.shelved_filter.as_mut()
+        && f.person.as_deref().is_some_and(|n| n.trim().to_lowercase() == from_key)
+    {
+        f.person = Some(to.clone());
+    }
     Ok(json!({"faces": faces, "photos": photos, "from": from, "to": to, "merged": other}))
 }
 
@@ -227,6 +232,8 @@ struct Similar {
     ready: bool,
     /// Photos the background scan has still to do.
     pending: usize,
+    complete: bool,
+    matching: (usize, usize),
 }
 
 fn rect_json(r: &lightz_geom::Rect) -> Value {
@@ -243,6 +250,15 @@ fn person(s: &mut Session, p: &Value) -> Result<Value> {
     let name = p.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| bad(C, "missing `name`"))?;
     let key = name.to_lowercase();
     let limit = p.get("more").and_then(Value::as_u64).map_or(120, |n| usize::try_from(n).unwrap_or(120)).min(1000);
+    let budget = p.get("budgetMs").and_then(Value::as_u64).map(|ms| std::time::Duration::from_millis(ms.clamp(1, 20)));
+    // The UI already holds the confirmed list. Polling the matcher must not rebuild thousands
+    // of JSON objects and parse them again on every animation frame.
+    if p["moreOnly"] == true {
+        let similar = imp::similar(s, &key, limit, budget);
+        return Ok(
+            json!({"more": similar.items, "ready": similar.ready, "pendingPhotos": similar.pending, "complete": similar.complete, "matching": {"done": similar.matching.0, "total": similar.matching.1}}),
+        );
+    }
     let (mut shown, mut total, mut confirmed) = (name.to_string(), 0usize, Vec::new());
     for ph in s.catalog.photos().filter(|ph| ph.in_library()) {
         for (index, r) in ph.meta.regions.iter().enumerate() {
@@ -258,9 +274,13 @@ fn person(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
-    let similar = if total > 0 { imp::similar(s, &key, limit) } else { Similar { items: Vec::new(), ready: false, pending: 0 } };
+    let similar = if total > 0 {
+        imp::similar(s, &key, limit, budget)
+    } else {
+        Similar { items: Vec::new(), ready: false, pending: 0, complete: true, matching: (0, 0) }
+    };
     Ok(
-        json!({"name": shown, "total": total, "confirmed": confirmed, "more": similar.items, "ready": similar.ready, "pendingPhotos": similar.pending}),
+        json!({"name": shown, "total": total, "confirmed": confirmed, "more": similar.items, "ready": similar.ready, "pendingPhotos": similar.pending, "complete": similar.complete, "matching": {"done": similar.matching.0, "total": similar.matching.1}}),
     )
 }
 
@@ -340,10 +360,12 @@ mod imp {
         current_with(s, cmd, true)
     }
 
-    /// Whether the background scan should look for faces in this photo: it is in the library, has no face regions at all
-    /// (nothing from XMP, nothing drawn or named, no earlier detection) and has not been searched yet.
+    /// Whether the background scan should look for faces in this photo: it is in the library, is not a video (the image
+    /// decoders can't read one, [`Photo::is_video`]), has no face regions at all (nothing from XMP, nothing drawn or
+    /// named, no earlier detection) and has not been searched yet.
     fn needs_search(s: &Session, photo: &Photo) -> bool {
         photo.in_library()
+            && !photo.is_video()
             && !photo.meta.regions.iter().any(|r| r.kind == RegionKind::Face)
             && !s.faces.scanned.contains(photo.id.0)
             && !s.faces.scan_failed.contains(&photo.id.0)
@@ -382,7 +404,14 @@ mod imp {
         for rect in found {
             meta.regions.push(Region { rect: *rect, kind: RegionKind::Face, name: None, description: Some(format!("{MARK}{LABEL}")) });
         }
+        let before = s.catalog.revision;
         if s.apply_system(Op::SetMeta { id, meta: Box::new(meta) }).is_ok() {
+            // Only unnamed regions were appended. Preserve any intervening user edit as a stale stamp.
+            if let Some((revision, _)) = s.faces.suggestions.as_mut().and_then(|job| job.stamp.as_mut())
+                && *revision == before
+            {
+                *revision = s.catalog.revision;
+            }
             // regions are not written to XMP, so no sidecar may be rewritten for this
             s.skip_auto_write = true;
         }
@@ -470,8 +499,7 @@ mod imp {
         let embedder = current(s, C)?;
         collect(s);
         let budget = Duration::from_millis(p.get("budgetMs").and_then(Value::as_u64).unwrap_or(200).min(600_000));
-        let first: Vec<PhotoId> =
-            p.get("ids").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(PhotoId).collect()).unwrap_or_default();
+        let first: Vec<PhotoId> = super::super::photo_ids(p, C)?.unwrap_or_default();
         let todo = pending(s, &first, false);
         let started = Instant::now();
         let (mut embedded, mut failed, mut done) = (0, 0, 0);
@@ -509,13 +537,12 @@ mod imp {
         if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
             return None;
         }
-        // days from civil (proleptic Gregorian)
-        let y = if m <= 2 { y - 1 } else { y };
-        let era = y.div_euclid(400);
-        let yoe = y - era * 400;
-        let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-        Some((era * 146_097 + doe - 719_468) * 86_400 + hh * 3600 + mm * 60 + ss)
+        // Days since 1970-01-01 (proleptic Gregorian); a day past the month's length rolls over as
+        // the old Hinnant arithmetic did.
+        let first = chrono::NaiveDate::from_ymd_opt(i32::try_from(y).ok()?, u32::try_from(m).ok()?, 1)?;
+        let date = first.checked_add_days(chrono::Days::new(u64::try_from(d - 1).ok()?))?;
+        let days = (date - chrono::NaiveDate::from_ymd_opt(1970, 1, 1)?).num_days();
+        Some(days * 86_400 + hh * 3600 + mm * 60 + ss)
     }
 
     /// `faces.evaluate`: leave-one-out over the library's named faces, to see how well recognition works on *your*
@@ -704,48 +731,63 @@ mod imp {
     /// is scored like a suggestion (the mean of its two closest faces of theirs) and kept above four fifths of the
     /// model's suggestion bar, since a person looks at these before anything is named. Only faces already embedded can be
     /// found; `ready` says whether recognition is running at all.
-    pub fn similar(s: &mut Session, key: &str, limit: usize) -> Similar {
-        let none = Similar { items: Vec::new(), ready: false, pending: 0 };
+    pub fn similar(s: &mut Session, key: &str, limit: usize, budget: Option<Duration>) -> Similar {
+        let none = Similar { items: Vec::new(), ready: false, pending: 0, complete: true, matching: (0, 0) };
         let Some(dir) = s.face_models_dir.clone() else { return none };
         if !enabled_cached(s, &dir) {
             return none;
         }
         let Ok(embedder) = current_with(s, "faces.person", false) else { return none };
         let pending = s.faces.queue.len() + s.faces.in_flight.len();
-        let (mut gallery, mut candidates): (Vec<Arc<[f32]>>, Vec<(u64, usize, Rect, Arc<[f32]>)>) = (Vec::new(), Vec::new());
-        for ph in s.catalog.photos().filter(|ph| ph.in_library()) {
-            for (index, r) in ph.meta.regions.iter().enumerate().filter(|(_, r)| r.kind == RegionKind::Face) {
-                let Some(e) = s.faces.index.get(ph.id.0, &r.rect) else { continue };
-                match r.name.as_deref() {
-                    Some(n) if n.trim().to_lowercase() == key => gallery.push(e.clone()),
-                    Some(_) => {}
-                    None => candidates.push((ph.id.0, index, r.rect, e.clone())),
+        let stamp = (s.catalog.revision, s.faces.index.generation);
+        if s.faces.suggestions.as_ref().is_none_or(|job| job.name != key || job.tag != s.faces.index.tag) {
+            s.faces.suggestions = Some(crate::person_suggestions::Suggestions::new(key.to_string(), s.faces.index.tag.clone()));
+        }
+        if s.faces
+            .suggestions
+            .as_mut()
+            .is_some_and(|job| job.index_edits != s.faces.index.edit_generation || job.refresh_needed(stamp, budget.is_none()))
+        {
+            let (mut gallery, mut candidates) = (Vec::new(), Vec::new());
+            for ph in s.catalog.photos().filter(|ph| ph.in_library()) {
+                for (index, r) in ph.meta.regions.iter().enumerate().filter(|(_, r)| r.kind == RegionKind::Face) {
+                    let Some(e) = s.faces.index.get(ph.id.0, &r.rect) else { continue };
+                    let is_person = r.name.as_deref().is_some_and(|n| n.trim().to_lowercase() == key);
+                    if r.name.is_some() && !is_person {
+                        continue;
+                    }
+                    let face = crate::person_suggestions::Face {
+                        key: (ph.id.0, index),
+                        rect: r.rect,
+                        view: s.faces.index.view(ph.id.0, &r.rect).unwrap_or(r.rect),
+                        embedding: e.clone(),
+                    };
+                    if is_person {
+                        gallery.push(face);
+                    } else {
+                        candidates.push(face);
+                    }
+                }
+            }
+            if let Some(job) = &mut s.faces.suggestions {
+                job.index_edits = s.faces.index.edit_generation;
+                if budget.is_some() {
+                    job.refresh_incremental(gallery, candidates, stamp);
+                } else {
+                    job.refresh(gallery, candidates, stamp);
                 }
             }
         }
-        let ready = Similar { items: Vec::new(), ready: true, pending };
-        if gallery.is_empty() {
-            return ready;
-        }
+        let Some(job) = &mut s.faces.suggestions else { return none };
+        job.step(budget);
         let bar = embedder.manifest().thresholds.match_cosine.unwrap_or(DEFAULT_THRESHOLD) * 0.8;
-        let refs: Vec<(&str, &[f32])> = gallery.iter().map(|e| ("person", &e[..])).collect();
-        let mut scored: Vec<(f32, u64, usize, Rect)> = candidates
+        let items = job.results(bar, limit)
             .into_iter()
-            .filter_map(|(photo, index, rect, e)| {
-                let score = matching::rank(&e, &refs).first()?.score;
-                (score >= bar).then_some((score, photo, index, rect))
+            .map(|(face, score)| {
+                json!({"photo": face.key.0, "index": face.key.1, "rect": super::rect_json(&face.rect), "view": super::rect_json(&face.view), "score": score})
             })
             .collect();
-        scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-        scored.truncate(limit);
-        let items = scored
-            .into_iter()
-            .map(|(score, photo, index, rect)| {
-                let view = s.face_view(PhotoId(photo), rect);
-                json!({"photo": photo, "index": index, "rect": super::rect_json(&rect), "view": super::rect_json(&view), "score": score})
-            })
-            .collect();
-        Similar { items, ..ready }
+        Similar { items, ready: true, pending, complete: job.current_complete(), matching: job.progress() }
     }
 
     /// Most faces put in order of likeness (the order is a pass over every pair of them).
@@ -968,6 +1010,22 @@ mod imp {
             let _ = std::fs::remove_dir_all(&d);
         }
 
+        /// A video went to the image decoders to be searched for faces and failed, once each launch: it is skipped, as the
+        /// grid's thumbnails skip it (issue #2682 is about those).
+        #[test]
+        fn a_video_is_not_searched_for_faces() {
+            let (mut s, d) = loaded("video");
+            let (a, _) = two_photos(&s);
+            let id = s.catalog.alloc_photo_id();
+            let path = d.join("clip.mp4").to_string_lossy().into_owned();
+            let clip = Photo::new(id, lightz_catalog::Source::File { path }, "clip.mp4", "VIDEO", 1920, 1080, "2026-10-24T00:00:00");
+            s.catalog.apply(Op::AddPhoto { photo: Box::new(clip) }).unwrap();
+            assert!(needs_search(&s, s.catalog.photo(a).unwrap()), "a photo is searched");
+            assert!(!needs_search(&s, s.catalog.photo(id).unwrap()));
+            assert!(!pending(&s, &[], true).contains(&id));
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
         #[test]
         fn only_the_background_scan_looks_for_faces_and_only_in_photos_without_any() {
             let (mut s, d) = loaded("search");
@@ -1008,6 +1066,44 @@ mod imp {
             // a worker that was still busy with the old library cannot put its faces into the new one
             assert_eq!(ingest(&mut s, old), (0, 0));
             assert!(s.faces.index.len() == 0 && !s.faces.scanned.contains(a.0));
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        /// Issue #5392: a content update that keeps the photo's content hash (Convert to DNG records the DNG's size) is no
+        /// new file: the faces embedded from it and the record that it was searched stay, so faces the user deleted
+        /// don't come back.
+        #[test]
+        fn a_content_update_with_the_same_hash_keeps_the_faces() {
+            let (mut s, d) = loaded("same-content");
+            let (a, _) = two_photos(&s);
+            // the photo's content hash on record, as an import from a file gives it
+            let p = s.catalog.photo(a).unwrap().clone();
+            let hashed = Op::SetContent {
+                id: a,
+                width: p.width,
+                height: p.height,
+                file_size: p.file_size,
+                content_hash: Some("raw".into()),
+                preview_only: p.preview_only.clone(),
+                preview_checked: p.preview_checked.clone(),
+            };
+            s.catalog.apply(hashed).unwrap();
+            let rect = region(0.2, None).rect;
+            s.faces.index.insert(a.0, &rect, unit(&[(0, 1.0)]));
+            s.faces.scanned.insert(a.0);
+            let p = s.catalog.photo(a).unwrap().clone();
+            let resized = Op::SetContent {
+                id: a,
+                width: p.width,
+                height: p.height,
+                file_size: p.file_size + 1000,
+                content_hash: p.content_hash.clone(),
+                preview_only: p.preview_only.clone(),
+                preview_checked: p.preview_checked.clone(),
+            };
+            s.commit("Convert 1 Photo to DNG", resized).unwrap();
+            assert!(s.faces.index.get(a.0, &rect).is_some() && s.faces.scanned.contains(a.0), "the faces stay");
+            assert!(!needs_search(&s, s.catalog.photo(a).unwrap()), "the photo isn't searched again");
             let _ = std::fs::remove_dir_all(&d);
         }
 
@@ -1061,13 +1157,13 @@ mod imp {
             put(&mut s, b, 0.1, unit(&[(0, 0.95), (1, 0.05)])); // looks just like Ann
             put(&mut s, b, 0.5, unit(&[(1, 1.0)])); // looks like Bob, not Ann
             put(&mut s, c, 0.3, unit(&[(0, 0.8), (1, 0.6)])); // somewhat like Ann
-            let r = similar(&mut s, "ann", 10);
+            let r = similar(&mut s, "ann", 10, None);
             assert!(r.ready);
             let found: Vec<(u64, u64)> = r.items.iter().map(|i| (i["photo"].as_u64().unwrap(), i["index"].as_u64().unwrap())).collect();
             assert_eq!(found, vec![(b.0, 0), (c.0, 0)], "best first; the face that looks like Bob is left out");
             assert!(r.items[0]["score"].as_f64().unwrap() > r.items[1]["score"].as_f64().unwrap());
-            assert_eq!(similar(&mut s, "ann", 1).items.len(), 1, "capped");
-            assert!(similar(&mut s, "nobody", 10).items.is_empty());
+            assert_eq!(similar(&mut s, "ann", 1, None).items.len(), 1, "capped");
+            assert!(similar(&mut s, "nobody", 10, None).items.is_empty());
             let _ = std::fs::remove_dir_all(&d);
         }
     }
@@ -1096,8 +1192,8 @@ mod imp {
         Ok(serde_json::json!({"active": false}))
     }
 
-    pub fn similar(_: &mut Session, _: &str, _: usize) -> super::Similar {
-        super::Similar { items: Vec::new(), ready: false, pending: 0 }
+    pub fn similar(_: &mut Session, _: &str, _: usize, _: Option<std::time::Duration>) -> super::Similar {
+        super::Similar { items: Vec::new(), ready: false, pending: 0, complete: true, matching: (0, 0) }
     }
 
     pub fn arrange_unnamed(_: &mut Session, _: &mut Vec<(u64, usize, lightz_geom::Rect)>, _: usize) -> super::Arranged {
@@ -1166,7 +1262,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Faces of a Person",
             [],
             None,
-            "{name, more?: 120} → {name, total, confirmed: [{photo, index, rect}], more: [{photo, index, rect, score}], ready, pendingPhotos} — the faces named `name` across the library, and the unnamed faces that look most like them (best first, already embedded ones only, once recognition is on); confirm one with `faces.setName`",
+            "{name, more?: 120, budgetMs?: 1..20, moreOnly?: false} → {name, total, confirmed: [{photo, index, rect, view}], more: [{photo, index, rect, view, score}], ready, pendingPhotos, complete, matching: {done, total}} — the faces named `name` across the library, and the unnamed faces that look most like them (best first, already embedded ones only, once recognition is on). With budgetMs, poll until complete; fully scored suggestions appear during matching, with checked-face progress. New scan arrivals wait for the active pass to finish. moreOnly omits name, total and confirmed for lightweight continuation queries. Without budgetMs, waits for all matches. Confirm with `faces.setName` or `faces.nameFaces`",
             super::always,
             person
         ),

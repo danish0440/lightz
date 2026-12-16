@@ -12,12 +12,18 @@ pub const STEP: f64 = 0.005;
 pub const BIG_STEP: f64 = 0.05;
 
 fn focused_key() -> Id {
-    Id::new("lc-canvas-handle-focused")
+    Id::unique("lc-canvas-handle-focused")
 }
 
 /// The egui id of the stand-in registered as `key` (to focus it, or find it in tests).
 pub fn id(key: &str) -> Id {
-    Id::new("lc-canvas-handle").with(key)
+    Id::unique("lc-canvas-handle").with(key)
+}
+
+/// Mark `id`, which has the focus this frame, as a stand-in on a canvas: [`has_focus`] then holds,
+/// so the app's shortcuts leave it the arrows, Return and Space.
+pub fn mark_focused(ctx: &egui::Context, id: Id) {
+    ctx.data_mut(|d| d.insert_temp(focused_key(), id));
 }
 
 /// Whether a canvas handle holds the keyboard focus: it keeps the arrow keys and Return from the
@@ -43,25 +49,44 @@ pub fn position_text(x: f64, y: f64) -> String {
 }
 
 /// The focusable stand-in for a handle drawn at `at`, named `name` with `value` (its position or
-/// size), registered for the control channel as `canvasHandle:<key>`.
+/// size), registered for the control channel as `canvasHandle:<key>`. Shows it, then reads the keys.
+/// A caller that moves the handle by the keys shows it at the moved place: [`read_keys`], then [`show`].
 pub fn handle(ui: &mut Ui, key: &str, name: &str, value: String, at: Pos2) -> HandleKeys {
+    show(ui, key, name, value, at);
+    read_keys(ui, key)
+}
+
+/// Show the stand-in for a handle drawn at `at` (see [`handle`]), with a focus ring when it has the focus.
+pub fn show(ui: &mut Ui, key: &str, name: &str, value: String, at: Pos2) {
     let id = id(key);
     let rect = Rect::from_center_size(at, vec2(14.0, 14.0));
     let resp = ui.interact(rect, id, egui::Sense::focusable_noninteractive());
     let label = name.to_string();
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label.clone()));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label.clone()));
     ui.ctx().accesskit_node_builder(id, |node| {
         node.set_value(value);
     });
-    crate::widgets::register(ui.ctx(), format!("canvasHandle:{key}"), rect);
-    let mut out = HandleKeys::default();
+    crate::widgets::register(ui, format!("canvasHandle:{key}"), rect);
     if !resp.has_focus() {
-        return out;
+        return;
     }
-    ui.data_mut(|d| d.insert_temp(focused_key(), id));
+    mark_focused(ui.ctx(), id);
+    // the arrows move the handle: egui keeps them from moving the focus to the nearest widget
+    ui.memory_mut(|m| {
+        m.set_focus_lock_filter(id, egui::EventFilter { tab: false, horizontal_arrows: true, vertical_arrows: true, escape: false });
+    });
     // a ring shows where the focus is
     ui.painter().circle_stroke(at, 9.0, egui::Stroke::new(2.0, ui.visuals().selection.stroke.color));
     ui.painter().circle_stroke(at, 11.0, egui::Stroke::new(1.0, egui::Color32::BLACK));
+}
+
+/// What the keys did to the stand-in registered as `key`: nothing unless it has the focus. The arrows,
+/// Return and Space are consumed.
+pub fn read_keys(ui: &Ui, key: &str) -> HandleKeys {
+    let mut out = HandleKeys::default();
+    if !ui.memory(|m| m.has_focus(id(key))) {
+        return out;
+    }
     ui.input_mut(|i| {
         let shift = i.modifiers.shift;
         let m = if shift { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE };
