@@ -9,8 +9,13 @@ description = "LightZ engine: session, command registry, history, render jobs, v
 workspace = true
 
 [dependencies]
+craft-plist = { workspace = true }
+craft-pdf-print.workspace = true
+craft-mime = { workspace = true }
+craft-sqlite = { workspace = true }
 # Paths stored in a Lightroom catalog are followed only to local files or the catalog's share.
 craft-docpath = { workspace = true }
+craft-naming = { workspace = true }
 lightz-geom = { workspace = true }
 lightz-color = { workspace = true }
 lightz-raster = { workspace = true }
@@ -18,6 +23,8 @@ lightz-develop = { workspace = true }
 lightz-scenes = { workspace = true }
 lightz-pipeline = { workspace = true }
 lightz-gpu = { workspace = true }
+# the memory the process may use (cgroup limits on Linux) for the budget
+lightz-sysmem = { workspace = true }
 lightz-catalog = { workspace = true }
 web-time = { workspace = true }
 lightz-preview = { workspace = true }
@@ -29,6 +36,7 @@ lightz-meta = { workspace = true }
 lightz-lensdb = { workspace = true }
 lightz-faces = { workspace = true }
 miniz_oxide = { workspace = true }
+craft-zip = { workspace = true }
 lightz-merge = { workspace = true }
 lightz-geocode = { workspace = true }
 lightz-slideshow = { workspace = true }
@@ -39,26 +47,52 @@ thiserror = { workspace = true }
 log = { workspace = true }
 ab_glyph = { workspace = true }
 # Apply the font’s vertical substitutions and origins to Japanese watermarks.
-harfrust = { version = "0.12", default-features = false, features = ["std"] }
+harfrust = { version = "0.13", default-features = false, features = ["std"] }
+unicode-normalization = "0.1"
 unicode-segmentation = "1.13"
 lightz-segment = { workspace = true, optional = true }
+# capture-time parsing for face recognition; HTTP dates of map tiles (map/http_date.rs)
+chrono = { workspace = true }
 
 # model downloads run natively only (the web build fetches no models)
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# The agent settings (Settings › AI Agents) the app and `lightz-cli mcp` share.
+craft-control = { workspace = true }
 lightz-fetch = { workspace = true }
+jiff = { workspace = true }
+# free space of the drive holding the preview cache (the low-disk alert; pure Rust: rustix / windows-sys)
+fs4 = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+winapi-util = { workspace = true }
 
 [features]
 # AI masks with SAM 3 (Object / Describe). Off for the web and CLI builds.
-sam = ["dep:lightz-segment"]
+sam = ["dep:lightz-segment", "lightz-gpu/sam"]
 denoise = ["dep:lightz-denoise", "lightz-denoise/runtime", "lightz-gpu/denoise"]
 rawnind-model = ["denoise", "lightz-denoise/rawnind-model", "lightz-denoise-core/rawnind-model"]
 
 [dev-dependencies]
+# Construct RAW errors using the same TIFF package as craft-raw.
 # tests record why they skip (`cargo xtask ci` lists the skips)
 lightz-testkit = { workspace = true }
+# `safe_file::without_hard_links`: the Lightroom archive's tests on a volume without hard links
+lightz-catalog = { workspace = true, features = ["fault-injection"] }
 # HDR JPEG XL tests read the file's colour encoding
-jxl-oxide = { workspace = true }
+craft-jxl = { workspace = true }
 # Lossless synthetic HEIC files (the import test; decoded when the codecs' `heif` feature is on).
-lightz-heif = { workspace = true, features = ["testdata"] }
+craft-heif = { workspace = true, features = ["testdata"] }
 libc = { workspace = true }
-lightz-tiff = { workspace = true }
+craft-tiff = { workspace = true }
+crc32fast = { workspace = true }
+
+# the user's id, for the Trash a disk keeps (safe calls: this crate forbids `unsafe`)
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# the Finder's Trash (photo.trashFiles): NSFileManager says where the file went, so undo can put it back,
+# and whether a folder's disk has a Trash (NSPathUtilities: the Trash directory search); objc2 for the
+# autorelease pool those calls need on a worker thread
+objc2 = { workspace = true }
+objc2-foundation = { workspace = true, features = ["NSFileManager", "NSURL", "NSString", "NSError", "NSPathUtilities"] }
