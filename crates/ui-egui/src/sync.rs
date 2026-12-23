@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use lightz_engine::activity::{Cancel, TaskGuard};
-use lightz_engine::sync::{FolderChanges, SyncChoice, SyncCommit, SyncInput, SyncJob, SyncProgress, SyncStep, scan_with};
+use lightz_engine::sync::{FolderChanges, SyncChoice, SyncCommit, SyncInput, SyncJob, SyncMode, SyncProgress, SyncStep, scan_with_mode};
 use serde_json::{Value, json};
 
 use crate::LightzApp;
@@ -18,21 +18,57 @@ use crate::theme::Tokens;
 /// A running scan of the dialog's folder.
 pub struct SyncTask {
     path: String,
+    /// What the dialog calls the folder (its row's detail).
+    name: String,
     progress: Arc<SyncProgress>,
     rx: std::sync::mpsc::Receiver<FolderChanges>,
     /// Its row in the activity stack; ✕ cancels the scan and closes the dialog.
     guard: TaskGuard,
 }
 
+/// What a scan's row shows: (done, of how many, detail). While the folder is listed, which comes
+/// first and on a network share can take minutes, a bar that moves on its own and how many
+/// folders and files were listed (a count stuck at "0 of 64085" looks like a scan that stopped);
+/// then the files and photos checked.
+pub(crate) fn scan_row(progress: &SyncProgress, name: &str) -> (u64, u64, String) {
+    match progress.listing() {
+        Some((folders, files)) => (0, 0, format!("{} · {name}", listing_text(folders, files))),
+        None => {
+            let (done, total) = progress.counts();
+            (done as u64, total as u64, name.to_string())
+        }
+    }
+}
+
+fn listing_text(folders: usize, files: usize) -> String {
+    crate::i18n::tr_format!("Listing folders — folders: {folders}, files: {files}", folders = folders, files = files)
+}
+
+/// Changing modes discards the old results and any choices made against them.
+pub(crate) fn set_mode(app: &mut LightzApp, p: &Value) -> Result<Value, String> {
+    let mode: SyncMode = serde_json::from_value(p["mode"].clone()).map_err(|_| "mode must be fast or full")?;
+    if mode != app.ui.settings.sync_mode {
+        let old = std::mem::replace(&mut app.ui.settings.sync_mode, mode);
+        if let Some(Dialog::SynchronizeFolder { path, name, disk, .. }) = app.ui.dialog.clone()
+            && let Err(e) = open(app, &path, &name, disk)
+        {
+            app.ui.settings.sync_mode = old;
+            return Err(e);
+        }
+    }
+    Ok(json!({"mode":mode}))
+}
+
 /// Open the dialog for folder `path` (called `name` in it) and start scanning.
 pub fn open(app: &mut LightzApp, path: &str, name: &str, disk: bool) -> Result<(), String> {
-    cancel(app);
     let input = SyncInput::new(&mut app.session, path, disk).map_err(|e| e.to_string())?;
+    cancel(app);
+    let mode = app.ui.settings.sync_mode;
     let progress = Arc::new(SyncProgress::default());
     let (tx, rx) = std::sync::mpsc::channel();
     let p = progress.clone();
     let job = move || {
-        let _ = tx.send(scan_with(input, &p));
+        let _ = tx.send(scan_with_mode(input, &p, mode));
     };
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::spawn(job);
@@ -40,7 +76,7 @@ pub fn open(app: &mut LightzApp, path: &str, name: &str, disk: bool) -> Result<(
     job();
     let guard = app.session.activity.start("sync", "Looking for changes", Cancel::Flag(progress.files.cancel.clone()));
     guard.detail(name);
-    app.sync = Some(SyncTask { path: path.to_string(), progress, rx, guard });
+    app.sync = Some(SyncTask { path: path.to_string(), name: name.to_string(), progress, rx, guard });
     let d = SyncChoice::default();
     app.ui.dialog = Some(Dialog::SynchronizeFolder {
         path: path.to_string(),
@@ -90,8 +126,9 @@ pub fn poll(app: &mut LightzApp, ctx: &egui::Context) {
         app.ui.dialog = None;
         return;
     }
-    let (done, total) = task.progress.counts();
-    task.guard.progress(done as u64, total as u64);
+    let (done, total, detail) = scan_row(&task.progress, &task.name);
+    task.guard.progress(done, total);
+    task.guard.detail(&detail);
     ctx.request_repaint_after(std::time::Duration::from_millis(100));
     let changes = match task.rx.try_recv() {
         Ok(c) => c,
@@ -105,11 +142,15 @@ pub fn poll(app: &mut LightzApp, ctx: &egui::Context) {
     };
     app.sync = None;
     let c = SyncCounts {
+        mode: changes.mode,
+        sidecars: changes.sidecars,
         offline: changes.offline,
         new: changes.new.len(),
         duplicates: changes.duplicates,
         unreadable: changes.unreadable.len(),
         missing: changes.missing.len(),
+        changed: changes.changed.len(),
+        changed_paths: changes.changed.iter().map(|p| p.path.clone()).collect(),
         metadata: changes.metadata.len(),
         moved: changes.moved.len(),
     };
@@ -120,25 +161,62 @@ pub fn poll(app: &mut LightzApp, ctx: &egui::Context) {
     }
 }
 
-/// How far the scan is (files probed, of how many).
-fn progress(app: &LightzApp) -> Option<(usize, usize)> {
-    app.sync.as_ref().map(|t| t.progress.counts())
+/// How far the scan is: the folders and files listed while it lists the folder, else the files
+/// and photos checked (done, of how many).
+enum ScanStage {
+    Listing(usize, usize),
+    Checking(usize, usize),
+}
+
+fn progress(app: &LightzApp) -> Option<ScanStage> {
+    app.sync.as_ref().map(|t| match t.progress.listing() {
+        Some((folders, files)) => ScanStage::Listing(folders, files),
+        None => {
+            let (done, total) = t.progress.counts();
+            ScanStage::Checking(done, total)
+        }
+    })
 }
 
 /// The dialog's body.
-pub fn body(app: &LightzApp, ui: &mut egui::Ui, dlg: &mut Dialog) {
+pub fn body(app: &mut LightzApp, ui: &mut egui::Ui, dlg: &mut Dialog) {
     let Dialog::SynchronizeFolder { path, name, counts, import_new, relink_moved, remove_missing, read_metadata, .. } = dlg else { return };
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let t = Tokens::get(ui.ctx());
     ui.set_min_width(420.0);
     ui.label(crate::i18n::tr("Bring the library up to date with this folder and the folders inside it:"));
     ui.label(egui::RichText::new(name.as_str()).strong());
     ui.label(egui::RichText::new(path.as_str()).color(t.text_dim));
-    ui.add_space(6.0);
+    ui.add_space(gap.stack);
+    let mode = app.ui.settings.sync_mode;
+    let modes = [
+        craft::ui::contract::Entry::new(SyncMode::Full, crate::i18n::tr("Full").to_string()),
+        craft::ui::contract::Entry::new(SyncMode::Fast, crate::i18n::tr("Fast").to_string()),
+    ];
+    let label = crate::i18n::tr("Scan mode");
+    let selected = ui
+        .horizontal(|ui| {
+            ui.label(label);
+            crate::widgets::select(ui, "combo:syncMode", label, mode, &modes, None, None)
+        })
+        .inner;
+    if let Some(next) = selected
+        && next != mode
+    {
+        if let Err(e) = app.run("view.syncMode", json!({"mode":next})) {
+            app.toast_error(ui.ctx(), e);
+        }
+        return;
+    }
+    if mode == SyncMode::Fast {
+        ui.label(crate::i18n::tr("Fast compares names for known photos. Choose Full to check sizes and read sidecar updates."));
+    }
     let Some(c) = counts.as_ref() else {
         ui.horizontal(|ui| {
-            ui.spinner();
+            crate::progress::spinner(ui, 14.0);
             match progress(app) {
-                Some((done, total)) if total > 0 => ui.label(format!("{} {done} / {total}", crate::i18n::tr("Scanning…"))),
+                Some(ScanStage::Listing(folders, files)) => ui.label(listing_text(folders, files)),
+                Some(ScanStage::Checking(done, total)) if total > 0 => ui.label(format!("{} {done} / {total}", crate::i18n::tr("Scanning…"))),
                 _ => ui.label(crate::i18n::tr("Scanning…")),
             }
         });
@@ -150,39 +228,77 @@ pub fn body(app: &LightzApp, ui: &mut egui::Ui, dlg: &mut Dialog) {
     }
     let choice = |ui: &mut egui::Ui, on: &mut bool, n: usize, text: String, widget: &str| {
         let r = ui.add_enabled(n > 0, egui::Checkbox::new(on, text));
-        crate::widgets::register(ui.ctx(), widget, r.rect);
+        crate::widgets::register(ui, widget, r.rect);
     };
     let count = |text: &str, n: usize| format!("{} ({n})", crate::i18n::tr(text));
+    let dim = |ui: &mut egui::Ui, s: &str| ui.label(egui::RichText::new(s).color(t.text_dim));
+    let skipped = |ui: &mut egui::Ui| {
+        if c.duplicates > 0 {
+            dim(ui, &count("Skipped: files already in the library elsewhere", c.duplicates));
+        }
+        if c.unreadable > 0 {
+            dim(ui, &count("Skipped: files that can't be read", c.unreadable));
+        }
+    };
+    if c.changed > 0 {
+        dim(ui, &count("Original files changed on disk: use Reload from Disk to update these photos", c.changed));
+        let row = ui.text_style_height(&egui::TextStyle::Body);
+        egui::ScrollArea::both().max_height(4.0 * row).show_rows(ui, row, c.changed_paths.len(), |ui, rows| {
+            for path in &c.changed_paths[rows] {
+                // A literal line break is valid in a Unix filename. Keep the row a single
+                // line and expose the original spelling in the tooltip.
+                ui.add(egui::Label::new(path.replace(['\r', '\n'], "⏎")).extend()).on_hover_text(path);
+            }
+        });
+    }
+    if c.mode == SyncMode::Fast {
+        dim(ui, &count("Photos with a listed XMP sidecar", c.sidecars));
+    }
+    if c.up_to_date() {
+        // nothing to choose: the answer takes the choices' place, and the one button closes
+        // (`only_shows`)
+        if c.mode == SyncMode::Fast {
+            ui.label(crate::i18n::tr("No photos to import, relink or remove."));
+        } else if c.changed == 0 {
+            ui.label(crate::i18n::tr("The library is up to date with this folder."));
+        }
+        skipped(ui);
+        return;
+    }
     choice(ui, import_new, c.new, count("Import new photos", c.new), "syncImportNew");
     choice(ui, relink_moved, c.moved, count("Relink photos whose file was renamed or moved", c.moved), "syncRelinkMoved");
     choice(ui, remove_missing, c.missing, count("Remove missing photos from the library", c.missing), "syncRemoveMissing");
-    choice(ui, read_metadata, c.metadata, count("Read metadata updates from XMP sidecars", c.metadata), "syncReadMetadata");
-    ui.add_space(6.0);
-    let dim = |ui: &mut egui::Ui, s: &str| ui.label(egui::RichText::new(s).color(t.text_dim));
-    if c.new + c.moved + c.missing + c.metadata == 0 {
-        dim(ui, crate::i18n::tr("The library is up to date with this folder."));
+    if c.mode == SyncMode::Full {
+        choice(ui, read_metadata, c.metadata, count("Read metadata updates from XMP sidecars", c.metadata), "syncReadMetadata");
     }
+    ui.add_space(gap.stack);
     if c.missing > 0 {
         dim(ui, crate::i18n::tr("Missing photos move to Recently Deleted and can be restored; no file on disk is touched."));
     }
     if c.metadata > 0 {
         dim(ui, crate::i18n::tr("Reading a sidecar replaces the photo's rating, labels, metadata and edits with what it says."));
     }
-    if c.duplicates > 0 {
-        dim(ui, &count("Skipped: files already in the library elsewhere", c.duplicates));
-    }
-    if c.unreadable > 0 {
-        dim(ui, &count("Skipped: files that can't be read", c.unreadable));
-    }
+    skipped(ui);
 }
 
 /// Synchronize with the dialog's choices: the scan the dialog showed is handed to a worker
 /// thread at once ([`SyncRun`]); nothing is read from disk on the UI thread. A scan that went
 /// stale (the folder's photos changed meanwhile) is refused and made again, keeping the choices.
+/// A folder that is up to date has nothing to hand over: confirming it only closes the dialog.
 pub fn confirm(app: &mut LightzApp, dlg: &Dialog) -> Result<Value, String> {
-    let Dialog::SynchronizeFolder { path, name, disk, counts: Some(_), import_new, relink_moved, remove_missing, read_metadata, .. } = dlg else {
+    let Dialog::SynchronizeFolder { path, name, disk, counts: Some(counts), import_new, relink_moved, remove_missing, read_metadata, .. } = dlg
+    else {
         return Err("the folder is still being scanned".into());
     };
+    // (before the busy checks: nothing is imported or written, so a running import or
+    // synchronize can't clash with it, and the dialog closes either way. Like every result the
+    // dialog shows, it is the scan's: a file added since is found by the next Synchronize)
+    if counts.up_to_date() {
+        if counts.mode == SyncMode::Fast {
+            return Ok(json!({"mode":"fast","namesUnchanged":true,"sidecars":counts.sidecars}));
+        }
+        return Ok(json!({"upToDate": true}));
+    }
     if app.sync_run.is_some() {
         return Err(crate::i18n::tr("A folder is already being synchronized").to_string());
     }
@@ -192,7 +308,7 @@ pub fn confirm(app: &mut LightzApp, dlg: &Dialog) -> Result<Value, String> {
     }
     let choice = SyncChoice { import_new: *import_new, relink_moved: *relink_moved, remove_missing: *remove_missing, read_metadata: *read_metadata };
     app.sync_owns_changes = false;
-    let started = match app.session.take_folder_changes(path) {
+    let started = match app.session.take_folder_changes(path).filter(|c| c.mode == counts.mode) {
         Some(changes) => SyncJob::start(&mut app.session, changes, choice).map_err(|e| e.to_string()),
         None => Err(format!("{path} changed since it was scanned: scan again")),
     };
@@ -241,7 +357,9 @@ pub struct SyncRun {
     /// Steps that went into the catalog but could not be saved (a full disk…), and why.
     not_saved: Vec<String>,
     commit: Option<SyncCommit>,
-    /// Cancel was pressed: nothing new is started; what was readied is still committed.
+    /// Cancel was pressed: nothing new is started; what was readied is still committed. Whether
+    /// that left work undone is decided when the worker ends (a Cancel after the last piece was
+    /// handed over stops nothing).
     stopping: bool,
     /// Its row in the activity stack (its ✕ is Cancel).
     guard: TaskGuard,
@@ -264,6 +382,54 @@ impl Drop for SyncRun {
     fn drop(&mut self) {
         self.progress.files.cancel.store(true, Ordering::Relaxed);
     }
+}
+
+/// Tests: a synchronize that stays running while the returned sender lives, so a drop that is
+/// released when another barrier goes meets a running Synchronize Folder deterministically
+/// (without waiting for a real folder's walk). The caller clears `sync_run` when done.
+#[cfg(test)]
+pub(crate) fn stall_run(app: &mut LightzApp, name: &str) -> Box<dyn std::any::Any> {
+    let progress = Arc::new(SyncProgress::default());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let guard = app.session.activity.start("sync", "Synchronizing folder", Cancel::Flag(progress.files.cancel.clone()));
+    guard.detail(name);
+    app.sync_run = Some(SyncRun {
+        name: name.to_string(),
+        progress,
+        crashed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        rx,
+        commit: None,
+        stopping: false,
+        not_saved: Vec::new(),
+        guard,
+    });
+    Box::new(tx)
+}
+
+/// Tests: a synchronize whose worker is over once the returned sender is dropped, having done
+/// `done` of `total` pieces of work (what [`SyncRun::counts`] says): the end of a run, without a
+/// real folder to race against. It has nothing to commit; the caller cancels it (or not) before
+/// the drop.
+#[cfg(test)]
+pub(crate) fn ending_run(app: &mut LightzApp, name: &str, (done, total): (usize, usize)) -> std::sync::mpsc::Sender<SyncStep> {
+    let progress = Arc::new(SyncProgress::default());
+    progress.to_check.store(total, Ordering::Relaxed);
+    progress.checked.store(done, Ordering::Relaxed);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let guard = app.session.activity.start("sync", "Synchronizing folder", Cancel::Flag(progress.files.cancel.clone()));
+    guard.detail(name);
+    let (_, commit) = SyncJob::start(&mut app.session, FolderChanges::default(), SyncChoice::default()).expect("nothing to ready");
+    app.sync_run = Some(SyncRun {
+        name: name.to_string(),
+        progress,
+        crashed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        rx,
+        commit: Some(commit),
+        stopping: false,
+        not_saved: Vec::new(),
+        guard,
+    });
+    tx
 }
 
 /// Commit what the worker readied (called every frame); when it is done, one undo step and a
@@ -301,8 +467,12 @@ pub fn poll_run(app: &mut LightzApp, ctx: &egui::Context) {
         run.commit = Some(commit);
         return;
     }
+    // The worker is over, so its counts are final. A Cancel that came after the last piece was
+    // handed over left nothing undone: that run finished.
+    let counts = run.counts();
+    let undone = counts.0 < counts.1;
     let (name, stopped, crashed, mut not_saved) =
-        (run.name.clone(), run.stopping, run.crashed.load(Ordering::Relaxed), std::mem::take(&mut run.not_saved));
+        (run.name.clone(), run.stopping && undone, run.crashed.load(Ordering::Relaxed), std::mem::take(&mut run.not_saved));
     app.sync_run = None;
     let mut report = None;
     if let Err(e) = app.session.execute_fn("folder.synchronize", |s| {
